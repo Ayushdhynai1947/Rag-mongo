@@ -27,8 +27,8 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 
 DEFAULT_TOP_K = 5
-# MongoDB error code for $vectorSearch not being available on community edition
-_SEARCH_NOT_ENABLED_CODE = 31082
+# MongoDB error codes that indicate Atlas-only $vectorSearch support is unavailable.
+_ATLAS_VECTORSEARCH_ERROR_CODES = {31082, 6047401}
 
 
 @dataclass
@@ -105,7 +105,7 @@ class Retriever:
         try:
             return self._atlas_search(query_vector, doc_id)
         except OperationFailure as exc:
-            if exc.code == _SEARCH_NOT_ENABLED_CODE:
+            if exc.code in _ATLAS_VECTORSEARCH_ERROR_CODES:
                 logger.warning(
                     "Atlas $vectorSearch not available (code %d). "
                     "Falling back to in-process cosine similarity search.",

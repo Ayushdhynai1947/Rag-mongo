@@ -88,9 +88,10 @@ class Ingestor:
         # Step 2 — Chunk
         chunks: list[TextChunk] = self._chunker.chunk_pages(pages, source_file)
         if not chunks:
-            logger.warning("No text chunks produced from '%s'. Skipping.", source_file)
-            return IngestionResult(
-                source_file=source_file, chunks_stored=0, doc_id=resolved_doc_id
+            raise ValueError(
+                f"No text could be extracted from '{source_file}'. "
+                "The PDF may be scanned/image-based (OCR required) or completely empty. "
+                "Check the ingestion logs for per-page warnings."
             )
 
         # Step 3 — Embed (batch for efficiency)

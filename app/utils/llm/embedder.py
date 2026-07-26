@@ -1,125 +1,106 @@
 """
 embedder.py
 -----------
-Sentence-Transformers embedding wrapper.
+Local embedding wrapper using sentence-transformers.
 
-Loads the configured model once at class instantiation and exposes
-methods to embed individual strings or batches. Validates output
-dimensions against the configured EMBEDDING_DIM to catch
-model/config mismatches early.
+The SentenceTransformer model is held as a class-level singleton so it is
+loaded exactly once for the lifetime of the process, regardless of how many
+Embedder instances are created across requests.
 """
 
 from __future__ import annotations
-
-from typing import TYPE_CHECKING
 
 from sentence_transformers import SentenceTransformer
 
 from app.utils.config.settings import settings
 from app.utils.logger import get_logger
 
-if TYPE_CHECKING:
-    pass
-
 logger = get_logger(__name__)
 
 
 class Embedder:
-    """
-    Wraps a SentenceTransformer model and provides typed embedding methods.
-
-    The model is loaded once on first instantiation and reused for all
-    subsequent calls — avoiding expensive repeated disk/network loads.
-    """
+    # ------------------------------------------------------------------ #
+    # Class-level singleton — shared across ALL Embedder instances        #
+    # ------------------------------------------------------------------ #
+    _model: SentenceTransformer | None = None
+    _loaded_model_name: str | None = None
 
     def __init__(self, model_name: str | None = None) -> None:
-        """
-        Initialise the embedder and load the model.
-
-        Args:
-            model_name: HuggingFace model identifier. Defaults to
-                        EMBEDDING_MODEL from settings.
-
-        Raises:
-            RuntimeError: If the model fails to load.
-        """
         self._model_name = model_name or settings.EMBEDDING_MODEL
         self._expected_dim = settings.EMBEDDING_DIM
+        # Eagerly load the model when the first Embedder is created
+        self._ensure_model()
 
-        try:
-            logger.info("Loading embedding model: %s", self._model_name)
-            self._model = SentenceTransformer(self._model_name)
-            logger.info("Embedding model loaded successfully.")
-        except Exception as exc:
-            raise RuntimeError(
-                f"Failed to load embedding model '{self._model_name}': {exc}"
-            ) from exc
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
 
     def embed_text(self, text: str) -> list[float]:
-        """
-        Embed a single string.
-
-        Args:
-            text: Input string to embed.
-
-        Returns:
-            Embedding vector as a list of floats.
-
-        Raises:
-            ValueError: If output dimension does not match EMBEDDING_DIM.
-        """
+        """Embed a single string and return the vector."""
         if not text or not text.strip():
             raise ValueError("Cannot embed an empty or whitespace-only string.")
-
-        vector: list[float] = self._model.encode(text, show_progress_bar=False).tolist()
+        vector = Embedder._model.encode(text, show_progress_bar=False).tolist()
         self._validate_dimensions(vector)
         return vector
 
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
         """
-        Embed a batch of strings efficiently.
-
-        Args:
-            texts: List of input strings. Empty strings are skipped
-                   and a warning is logged for each.
-
-        Returns:
-            List of embedding vectors in the same order as valid inputs.
-
-        Raises:
-            ValueError: If texts is empty after filtering.
+        Embed a list of strings and return a list of vectors.
+        The returned list has the same length as the input — empty strings
+        are replaced with a zero vector so indices stay aligned with chunks.
         """
-        valid_texts = [t for t in texts if t and t.strip()]
-        skipped = len(texts) - len(valid_texts)
+        if not texts:
+            raise ValueError("texts list must not be empty.")
+
+        valid_indices = [i for i, t in enumerate(texts) if t and t.strip()]
+        skipped = len(texts) - len(valid_indices)
 
         if skipped:
             logger.warning(
-                "%d empty/whitespace string(s) were skipped during batch embedding.",
+                "%d empty/whitespace string(s) skipped during batch embedding.",
                 skipped,
             )
-        if not valid_texts:
+        if not valid_indices:
             raise ValueError("All provided texts are empty. Nothing to embed.")
 
-        vectors = self._model.encode(
+        valid_texts = [texts[i] for i in valid_indices]
+        raw_vectors = Embedder._model.encode(
             valid_texts,
             batch_size=32,
             show_progress_bar=False,
             convert_to_numpy=True,
         ).tolist()
 
-        for vec in vectors:
+        # Re-assemble full-length list, filling skipped positions with zeros
+        zero = [0.0] * self._expected_dim
+        result: list[list[float]] = [zero] * len(texts)
+        for list_pos, original_idx in enumerate(valid_indices):
+            vec = raw_vectors[list_pos]
             self._validate_dimensions(vec)
+            result[original_idx] = vec
 
-        logger.debug("Batch embedded %d text(s).", len(valid_texts))
-        return vectors
+        logger.debug("Batch embedded %d text(s) (%d skipped).", len(valid_indices), skipped)
+        return result
+
+    # ------------------------------------------------------------------
+    # Private helpers
+    # ------------------------------------------------------------------
+
+    def _ensure_model(self) -> None:
+        """Load the model into the class-level singleton if not already loaded."""
+        if Embedder._model is not None and Embedder._loaded_model_name == self._model_name:
+            return
+        try:
+            logger.info("Loading local embedding model: %s", self._model_name)
+            Embedder._model = SentenceTransformer(self._model_name)
+            Embedder._loaded_model_name = self._model_name
+            logger.info("Embedding model loaded successfully.")
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to load embedding model '{self._model_name}': {exc}"
+            ) from exc
 
     def _validate_dimensions(self, vector: list[float]) -> None:
-        """
-        Assert the embedding vector matches the configured dimension.
-
-        Raises:
-            ValueError: On dimension mismatch.
-        """
         actual_dim = len(vector)
         if actual_dim != self._expected_dim:
             raise ValueError(
